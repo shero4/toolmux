@@ -42,7 +42,7 @@ aws ec2 authorize-security-group-ingress --region REGION --group-id SECURITY_GRO
 
  Port 80 redirects to
 HTTPS and handles certificate validation; agents must send credentials only to
-HTTPS. Caddy forwards only exact `/mcp`, `/v1/*`, and `/oauth/callback` paths to
+HTTPS. Caddy forwards only exact `/mcp` (and `/mcp/`), `/v1/*`, and `/oauth/callback` paths to
 loopback port 8080, preserving authorization headers and streaming responses.
 The callback accepts only a short-lived, single-use OAuth state created from the
 private dashboard and then returns the browser to that private URL. Everything
