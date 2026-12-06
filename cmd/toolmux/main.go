@@ -101,6 +101,7 @@ func main() {
 	}
 	ui.SetGatewayURL(cfg.GatewayURL)
 	mcpHandler := mcp.NewHandler(db, executor, oauthManager, log)
+	mcpHandler.SetCatalogRefresher(health)
 	adminHandler := control.New(db, health, hermesImporter, control.Token(cfg.MasterKey))
 	// Tool calls may legitimately run for up to an hour, so responses are not
 	// given a fixed write deadline; each executor bounds its own work.

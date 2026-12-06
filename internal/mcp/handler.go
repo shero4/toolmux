@@ -2,7 +2,9 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shero4/toolmux/internal/store"
@@ -20,6 +23,9 @@ const (
 	modernProtocol = "2026-07-28"
 	legacyProtocol = "2025-11-25"
 	toolPageSize   = 200
+	// refreshInterval bounds catalog re-discovery triggered by unknown-tool
+	// replies to one per connection per interval.
+	refreshInterval = 30 * time.Second
 )
 
 var legacyProtocols = map[string]bool{"2024-11-05": true, "2025-03-26": true, "2025-06-18": true, legacyProtocol: true}
@@ -29,6 +35,14 @@ type Handler struct {
 	caller      ToolCaller
 	credentials CredentialResolver
 	log         *slog.Logger
+	refresher   CatalogRefresher
+	refreshed   sync.Map // connection ID -> time.Time of the last triggered refresh
+}
+
+// CatalogRefresher re-discovers connection catalogs in the background. The
+// connection checker implements it.
+type CatalogRefresher interface {
+	CheckMany(ids []string)
 }
 
 type ToolCaller interface {
@@ -39,9 +53,13 @@ type CredentialResolver interface {
 	Resolve(context.Context, store.Connection, store.Credential) (store.Credential, error)
 }
 
-func NewHandler(store *store.Store, caller ToolCaller, credentials CredentialResolver, log *slog.Logger) http.Handler {
+func NewHandler(store *store.Store, caller ToolCaller, credentials CredentialResolver, log *slog.Logger) *Handler {
 	return &Handler{store: store, caller: caller, credentials: credentials, log: log}
 }
+
+// SetCatalogRefresher makes an upstream "unknown tool" reply re-discover that
+// connection's catalog right away instead of at the next scheduled check.
+func (h *Handler) SetCatalogRefresher(refresher CatalogRefresher) { h.refresher = refresher }
 
 type inboundRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -264,6 +282,9 @@ func (h *Handler) listTools(w http.ResponseWriter, ctx context.Context, id, raw 
 		}
 		items = append(items, item)
 	}
+	// The transport has no server-to-client stream, so listChanged stays false;
+	// clients compare this version to know when to re-list.
+	w.Header().Set("X-Toolmux-Catalog-Version", catalogVersion(tools))
 	result := map[string]any{"tools": items}
 	if end < len(tools) {
 		result["nextCursor"] = encodeCursor(end)
@@ -312,6 +333,9 @@ func (h *Handler) callTool(w http.ResponseWriter, ctx context.Context, id, raw j
 	}
 	result, err := h.caller.Call(ctx, tool, connection, credential, store.ToolCall{Arguments: params.Arguments, InputResponses: params.InputResponses, RequestState: params.RequestState})
 	if err != nil {
+		if errors.Is(err, ErrUnknownTool) {
+			h.refreshCatalog(connection.ID)
+		}
 		h.log.Error("call upstream", "tool", tool.ExposedName, "error", err)
 		h.audit(ctx, agent.ID, connection.ID, tool.ID, "tools/call", "error", err.Error(), time.Since(start))
 		// Report the failure as a tool result with isError (the MCP convention
@@ -329,7 +353,55 @@ func (h *Handler) callTool(w http.ResponseWriter, ctx context.Context, id, raw j
 		h.writeError(w, id, -32603, "invalid upstream result")
 		return
 	}
+	if unknownToolResult(decoded) {
+		h.refreshCatalog(connection.ID)
+	}
 	h.writeResult(w, id, h.decorate(decoded, modern))
+}
+
+// refreshCatalog re-discovers a connection whose upstream no longer knows a
+// tool, at most once per refreshInterval.
+func (h *Handler) refreshCatalog(connectionID string) {
+	if h.refresher == nil {
+		return
+	}
+	now := time.Now()
+	if last, ok := h.refreshed.Load(connectionID); ok && now.Sub(last.(time.Time)) < refreshInterval {
+		return
+	}
+	h.refreshed.Store(connectionID, now)
+	h.refresher.CheckMany([]string{connectionID})
+}
+
+// unknownToolResult recognizes tool results that report an unknown tool name:
+// RTCS Admin's structured {"error":"unknown_tool"} and the "Unknown tool: x"
+// text of the Python MCP SDK.
+func unknownToolResult(result map[string]any) bool {
+	if isError, _ := result["isError"].(bool); !isError {
+		return false
+	}
+	if structured, ok := result["structuredContent"].(map[string]any); ok && structured["error"] == "unknown_tool" {
+		return true
+	}
+	content, _ := result["content"].([]any)
+	if len(content) == 0 {
+		return false
+	}
+	first, _ := content[0].(map[string]any)
+	text, _ := first["text"].(string)
+	return strings.HasPrefix(strings.ToLower(text), "unknown tool")
+}
+
+// catalogVersion is a short hash of the tool definitions an agent can see.
+func catalogVersion(tools []store.Tool) string {
+	digest := sha256.New()
+	for _, tool := range tools {
+		for _, part := range [][]byte{[]byte(tool.ExposedName), []byte(tool.Title), []byte(tool.Description), tool.InputSchema, tool.OutputSchema, tool.Annotations} {
+			digest.Write(part)
+			digest.Write([]byte{0})
+		}
+	}
+	return hex.EncodeToString(digest.Sum(nil))[:16]
 }
 
 // audit records an outcome and logs, rather than hides, a failure to do so.
