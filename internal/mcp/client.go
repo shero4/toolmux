@@ -20,6 +20,15 @@ import (
 
 var ErrUnauthorized = errors.New("upstream rejected the credential")
 
+// ErrSessionExpired means the upstream answered 404 to a request that carried
+// its Mcp-Session-Id: the session is gone and nothing was processed, so the
+// exchange is re-initialized once and retried.
+var ErrSessionExpired = errors.New("upstream session expired")
+
+// ErrUnknownTool means the upstream no longer knows a tool Toolmux exposes:
+// its catalog changed since the last discovery.
+var ErrUnknownTool = errors.New("upstream does not know the tool")
+
 const (
 	maxMessageSize  = 32 << 20
 	maxToolPages    = 100
@@ -73,6 +82,14 @@ func NewClient() *Client {
 }
 
 func (c *Client) Discover(ctx context.Context, connection store.Connection, credential store.Credential) ([]store.Tool, error) {
+	tools, err := c.discover(ctx, connection, credential)
+	if errors.Is(err, ErrSessionExpired) {
+		tools, err = c.discover(ctx, connection, credential)
+	}
+	return tools, err
+}
+
+func (c *Client) discover(ctx context.Context, connection store.Connection, credential store.Credential) ([]store.Tool, error) {
 	session, err := c.connect(ctx, connection, credential)
 	if err != nil {
 		return nil, err
@@ -107,6 +124,14 @@ func (c *Client) Discover(ctx context.Context, connection store.Connection, cred
 }
 
 func (c *Client) Call(ctx context.Context, connection store.Connection, credential store.Credential, tool string, call store.ToolCall, inputSchema json.RawMessage) (json.RawMessage, error) {
+	result, err := c.call(ctx, connection, credential, tool, call, inputSchema)
+	if errors.Is(err, ErrSessionExpired) {
+		result, err = c.call(ctx, connection, credential, tool, call, inputSchema)
+	}
+	return result, err
+}
+
+func (c *Client) call(ctx context.Context, connection store.Connection, credential store.Credential, tool string, call store.ToolCall, inputSchema json.RawMessage) (json.RawMessage, error) {
 	session, err := c.connect(ctx, connection, credential)
 	if err != nil {
 		return nil, err
@@ -172,6 +197,9 @@ func (s *session) call(ctx context.Context, method string, params any, result an
 		return err
 	}
 	if response.Error != nil {
+		if method == "tools/call" && unknownToolError(response.Error) {
+			return fmt.Errorf("upstream %s: %w: %w", method, ErrUnknownTool, response.Error)
+		}
 		return fmt.Errorf("upstream %s: %w", method, response.Error)
 	}
 	if result == nil {
@@ -181,6 +209,13 @@ func (s *session) call(ctx context.Context, method string, params any, result an
 		return fmt.Errorf("decode upstream %s result: %w", method, err)
 	}
 	return nil
+}
+
+// unknownToolError recognizes the JSON-RPC errors MCP servers use for a tool
+// name they do not have.
+func unknownToolError(err *rpcError) bool {
+	message := strings.ToLower(err.Message)
+	return err.Code == -32601 || (err.Code == -32602 && strings.Contains(message, "unknown tool"))
 }
 
 func (s *session) notify(ctx context.Context, method string, params any) error {
@@ -223,7 +258,8 @@ func (s *session) send(ctx context.Context, payload rpcRequest, expectResponse b
 			req.Header.Set("Mcp-Param-"+name, value)
 		}
 	}
-	if s.sessionID != "" {
+	sentSession := s.sessionID != ""
+	if sentSession {
 		req.Header.Set("Mcp-Session-Id", s.sessionID)
 	}
 	s.applyCredential(req)
@@ -237,6 +273,10 @@ func (s *session) send(ctx context.Context, payload rpcRequest, expectResponse b
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return rpcResponse{}, ErrUnauthorized
+	}
+	if resp.StatusCode == http.StatusNotFound && sentSession {
+		s.sessionID = ""
+		return rpcResponse{}, ErrSessionExpired
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))

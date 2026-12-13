@@ -119,6 +119,9 @@ func (s *Server) Handler(mcpHandler, adminHandler http.Handler, inference ...htt
 	static, _ := fs.Sub(assets, "static")
 	mux.Handle("GET /static/", http.StripPrefix("/static/", cacheForever(http.FileServer(http.FS(static)))))
 	mux.Handle("/mcp", mcpHandler)
+	// Clients that normalize the endpoint to a trailing slash reach the same
+	// handler; a redirect would make them re-send the bearer token and body.
+	mux.Handle("/mcp/{$}", mcpHandler)
 	mux.Handle("/admin/mcp", adminHandler)
 	if len(inference) > 0 {
 		mux.Handle("/v1/", inference[0])
@@ -279,7 +282,7 @@ func returnTarget(value, fallback string) string {
 // authenticate with bearer tokens instead.
 func sameOrigin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path != "/mcp" && r.URL.Path != "/admin/mcp" {
+		if r.Method == http.MethodPost && r.URL.Path != "/mcp" && r.URL.Path != "/mcp/" && r.URL.Path != "/admin/mcp" {
 			if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
 				http.Error(w, "invalid origin", http.StatusForbidden)
 				return

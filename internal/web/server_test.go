@@ -113,3 +113,21 @@ func TestUpdatesRequireAdministrator(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPEndpointServedWithTrailingSlash(t *testing.T) {
+	var hits int
+	mcpStub := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { hits++; w.WriteHeader(http.StatusNoContent) })
+	handler := (&Server{}).Handler(mcpStub, http.NotFoundHandler())
+	for _, path := range []string{"/mcp", "/mcp/"} {
+		request := httptest.NewRequest(http.MethodPost, path, nil)
+		request.Header.Set("Origin", "https://client.example")
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusNoContent {
+			t.Errorf("%s: status %d", path, recorder.Code)
+		}
+	}
+	if hits != 2 {
+		t.Fatalf("mcp handler reached %d times, want 2", hits)
+	}
+}
